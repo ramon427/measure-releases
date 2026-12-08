@@ -1,0 +1,163 @@
+# Builds Measure Beta (MEASURE_RELEASE_CHANNEL=beta) from the private ramon427/Measure
+# dev branch and publishes it to the private ramon427/measure-beta-releases repo. Installed
+# Measure Beta copies read it through getmeasure.app/api/desktop/beta, which answers only
+# signed-in Measure admins. Measure's own releases (release.yml) are untouched.
+#
+# Needs: the private repo ramon427/measure-beta-releases, and the secret
+# MEASURE_BETA_RELEASES_TOKEN here (fine-grained token, Contents read/write on that repo
+# only). The web app needs DESKTOP_BETA_RELEASES_TOKEN (Contents read-only, same repo).
+# Mac waits on Apple's developer agreement; Windows and Linux build now.
+name: Beta
+
+on:
+  schedule:
+    # Nightly, 03:00 UTC; skipped when dev hasn't changed since the last beta.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source branch, tag or commit in ramon427/Measure
+        required: true
+        default: dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta
+  cancel-in-progress: false
+
+env:
+  BETA_REPO: ramon427/measure-beta-releases
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      sha: ${{ steps.source.outputs.sha }}
+      skip: ${{ steps.pick.outputs.skip }}
+    steps:
+      - name: Resolve the source commit
+        id: source
+        run: |
+          sha=$(gh api "repos/ramon427/Measure/commits/${{ inputs.ref || 'dev' }}" -q .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.MEASURE_SOURCE_TOKEN }}
+
+      # The next stable patch, as a prerelease: 0.1.37-beta.<run>. Beta versions sort
+      # above the stable release they come after, and each run is newer than the last.
+      - name: Pick the version
+        id: pick
+        run: |
+          previous=$(gh release list -R "$BETA_REPO" --limit 1 --exclude-drafts --json tagName -q '.[0].tagName')
+          if [ -n "$previous" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            built=$(gh release view "$previous" -R "$BETA_REPO" --json body -q .body | sed -n 's/.*<!-- source: \([0-9a-f]\{40\}\) -->.*/\1/p')
+            if [ "$built" = "${{ steps.source.outputs.sha }}" ]; then
+              echo "dev hasn't changed since $previous"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          stable=$(gh release list -R ramon427/measure-releases --limit 1 --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName' | sed 's/^v//; s/-.*//')
+          IFS=. read -r major minor patch <<<"${stable:-0.1.0}"
+          echo "version=$major.$minor.$((patch + 1))-beta.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.MEASURE_BETA_RELEASES_TOKEN }}
+
+      - name: Create the draft beta release
+        if: steps.pick.outputs.skip != 'true'
+        run: |
+          tag="v${{ steps.pick.outputs.version }}"
+          printf 'Measure Beta from dev.\n\n<!-- source: %s -->\n' "${{ steps.source.outputs.sha }}" > notes.md
+          gh release create "$tag" -R "$BETA_REPO" --draft --prerelease \
+            --title "${{ steps.pick.outputs.version }}" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ secrets.MEASURE_BETA_RELEASES_TOKEN }}
+
+  build:
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32
+            target: --win
+            feed: beta.yml
+          - os: ubuntu-latest
+            platform: linux
+            target: --linux
+            feed: beta-linux.yml
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      MEASURE_RELEASE_CHANNEL: beta
+      MEASURE_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      VITE_MEASURE_VERSION: ${{ needs.version.outputs.version }}
+      MEASURE_RELEASE_SUPABASE_URL: ${{ vars.MEASURE_RELEASE_SUPABASE_URL }}
+      MEASURE_RELEASE_SUPABASE_ANON_KEY: ${{ vars.MEASURE_RELEASE_SUPABASE_ANON_KEY }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ramon427/Measure
+          ref: ${{ needs.version.outputs.sha }}
+          token: ${{ secrets.MEASURE_SOURCE_TOKEN }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - run: node scripts/dev/apply-dependency-patches.mjs
+
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run build && npm run build:engine
+
+      - name: Stage the app
+        working-directory: apps/desktop
+        run: node scripts/stage-release.mjs --platform ${{ matrix.platform }}
+
+      # The generic feed can't upload, so electron-builder only writes the installers and
+      # beta*.yml; the feed goes up last, so no copy sees a feed before its installer.
+      - name: Package
+        working-directory: apps/desktop
+        run: npx electron-builder --projectDir release/app --config ../../electron-builder.config.cjs ${{ matrix.target }} --publish never
+
+      - name: Upload to the draft
+        working-directory: apps/desktop/release/dist
+        run: |
+          tag="v${{ needs.version.outputs.version }}"
+          gh release upload "$tag" -R "$BETA_REPO" --clobber Measure-Beta-*
+          gh release upload "$tag" -R "$BETA_REPO" --clobber "${{ matrix.feed }}"
+        env:
+          GH_TOKEN: ${{ secrets.MEASURE_BETA_RELEASES_TOKEN }}
+
+      # Whichever of Windows and Linux finishes second publishes.
+      - name: Publish once the Windows and Linux feeds are in
+        run: |
+          tag="v${{ needs.version.outputs.version }}"
+          assets=$(gh release view "$tag" -R "$BETA_REPO" --json assets -q '.assets[].name')
+          for file in beta.yml beta-linux.yml; do
+            grep -qx "$file" <<<"$assets" || { echo "No $file yet; the other build publishes"; exit 0; }
+          done
+          gh release edit "$tag" -R "$BETA_REPO" --draft=false
+        env:
+          GH_TOKEN: ${{ secrets.MEASURE_BETA_RELEASES_TOKEN }}
+
+  # Keeps the ten newest betas; the website only reads the five newest.
+  prune:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          gh release list -R "$BETA_REPO" --exclude-drafts --limit 100 --json tagName -q '.[10:][].tagName' |
+            while read -r tag; do gh release delete "$tag" -R "$BETA_REPO" --yes --cleanup-tag; done
+        env:
+          GH_TOKEN: ${{ secrets.MEASURE_BETA_RELEASES_TOKEN }}
