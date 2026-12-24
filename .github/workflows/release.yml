@@ -209,6 +209,13 @@ jobs:
           name: engine-darwin-x64
           path: ${{ env.APP_DIR }}/engine/dist-darwin-x64
 
+      - name: Install Go for the Mac Tailscale helper
+        if: matrix.platform == 'darwin' && hashFiles('apps/*/tailnet/go.mod') != ''
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ env.APP_DIR }}/tailnet/go.mod
+          cache: false
+
       - name: Stage the app
         working-directory: ${{ env.APP_DIR }}
         run: node scripts/stage-release.mjs --platform ${{ matrix.platform }}
